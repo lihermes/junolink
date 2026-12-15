@@ -33,5 +33,18 @@
   "dangerousApproval": true,
   "verifyCommand": null,
   "backupKeep": 5,
-  "nodes": []
+  "nodes": [],
+  "sessionMaxTurns": 10,
+  "eventKeep": 500,
+  "eventWatch": true,
+  "autoVerify": true,
+  "verifyWorkers": [
+    "codex",
+    "agy",
+    "kimi",
+    "cursor"
+  ],
+  "verifyTimeoutMs": 180000,
+  "certWarnDays": 14,
+  "pluginsDir": "plugins"
 }

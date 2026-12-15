@@ -1,0 +1,12 @@
+{
+  "name": "kimi",
+  "description": "Kimi Code CLI (TEMPLATE - verify flags against kimi --help before use)",
+  "command": ["kimi"],
+  "session": {
+    "idPattern": "conversation_id[\"':= ]+([A-Za-z0-9_-]+)",
+    "resumeArgs": ["--conversation", "{id}"],
+    "insertAt": 0
+  },
+  "usagePattern": "total_tokens[\"':= ]+(\\d+)",
+  "dangerousPatterns": []
+}

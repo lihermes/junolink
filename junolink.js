@@ -27,9 +27,9 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const STARTED_AT = Date.now();
 const METRICS = { requests: 0, errors: 0, authFailures: 0, byOp: {}, workers: {}, sources: {} };
 let CONFIG_RELOADED_AT=null, CONFIG_RELOAD_NOTE='token/port/tls/roots require restart';
@@ -79,6 +79,13 @@ let MAX_PARALLEL = cfg.maxParallelJobs || 2;
 let DANGEROUS_APPROVAL = cfg.dangerousApproval !== false;
 let ALLOWED_SOURCES = Array.isArray(cfg.allowedSources)?cfg.allowedSources:null;
 let VERIFY_CFG = cfg.verifyCommand || null;
+// v0.6 settings (all optional; defaults apply when absent from user config)
+let SESSION_MAX_TURNS = cfg.sessionMaxTurns || 10;
+let EVENT_KEEP = cfg.eventKeep || 500;
+let AUTO_VERIFY = cfg.autoVerify !== false;
+let VERIFY_WORKERS = new Set((cfg.verifyWorkers || ['codex','agy','kimi','cursor']).map(x=>String(x).toLowerCase()));
+let CERT_WARN_DAYS = cfg.certWarnDays != null ? cfg.certWarnDays : 14;
+let EVENT_WATCH = cfg.eventWatch !== false;
 const AUDIT_PATH = cfg.auditLog ? path.resolve(path.dirname(configPath), cfg.auditLog) : null;
 
 const ROOTS = new Map();
@@ -89,6 +96,132 @@ for (const r of cfg.roots) {
   catch (e) { console.error(`[junolink] root "${r.name}" not found: ${r.path}`); process.exit(1); }
   if (!fs.statSync(real).isDirectory()) { console.error(`[junolink] root "${r.name}" is not a directory: ${r.path}`); process.exit(1); }
   ROOTS.set(r.name, { name: r.name, real, write: r.write === true });
+}
+
+// ---------- v0.6: event bus ----------
+// Unified in-memory event log. GET /events?since=<seq> returns increments so
+// the orchestrator can reconstruct queued->running->done->verify without
+// polling every job. seq is monotonic; only the newest EVENT_KEEP are kept.
+const EVENTS = [];
+let eventSeq = 0;
+const eventWaiters = new Set();
+function emitEvent(type, data) {
+  const ev = { seq: ++eventSeq, t: new Date().toISOString(), type, ...(data || {}) };
+  EVENTS.push(ev);
+  while (EVENTS.length > EVENT_KEEP) EVENTS.shift();
+  for (const w of [...eventWaiters]) { try { w(ev); } catch (_) {} }
+  return ev;
+}
+function handleEvents(req, res, url) {
+  const since = Math.max(parseInt(url.searchParams.get('since') || '0', 10) || 0, 0);
+  const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || '200', 10) || 200, 1), 1000);
+  const waitSec = Math.min(Math.max(parseFloat(url.searchParams.get('wait') || '0') || 0, 0), 25);
+  const collect = () => EVENTS.filter((e) => e.seq > since).slice(0, limit);
+  const reply = (evs) => send(res, 200, {
+    ok: true, events: evs,
+    latestSeq: eventSeq,
+    oldestSeq: EVENTS.length ? EVENTS[0].seq : eventSeq + 1,
+    truncated: EVENTS.length > 0 && since < EVENTS[0].seq - 1,
+  });
+  const now = collect();
+  if (now.length || waitSec <= 0) return reply(now);
+  // Long-poll: wake on the next event or after waitSec.
+  let done = false;
+  const finish = () => { if (done) return; done = true; eventWaiters.delete(onEv); clearTimeout(timer); reply(collect()); };
+  const onEv = () => finish();
+  const timer = setTimeout(finish, waitSec * 1000);
+  eventWaiters.add(onEv);
+  req.on('close', () => { done = true; eventWaiters.delete(onEv); clearTimeout(timer); });
+}
+
+// ---------- v0.6: worker plugins ----------
+// A plugin is one JSON file in <config-dir>/plugins/<name>.json:
+//   { "name":"kimi", "description":"...",
+//     "command":["C:/path/kimi.exe"],           // fixed argv prefix, no shell
+//     "session":{ "idPattern":"conversation_id[\\\"':= ]+([A-Za-z0-9_-]+)",
+//                 "resumeArgs":["--conversation","{id}"], "insertAt":0 },
+//     "usagePattern":"total_tokens[\\\"':= ]+(\\d+)",
+//     "dangerousPatterns":["..."] }
+// Adding a worker = drop the file + restart (or touch config to hot-reload).
+// No core change needed. Plugin files are trusted local config, same trust
+// level as execCommands in the main config.
+const PLUGINS = new Map();
+function loadPlugins() {
+  PLUGINS.clear();
+  const dir = path.resolve(path.dirname(configPath), cfg.pluginsDir || 'plugins');
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch (_) { return; }
+  for (const f of files) {
+    try {
+      const p = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      if (!p.name || !Array.isArray(p.command) || !p.command.length) continue;
+      p.name = String(p.name).toLowerCase();
+      PLUGINS.set(p.name, p);
+    } catch (e) { console.error('[junolink] bad plugin ' + f + ': ' + e.message); }
+  }
+}
+loadPlugins();
+
+// Built-in session adapters (codex / agy). Plugins may override by name.
+// Resume is ALWAYS by explicit stored id; --last/--continue are rejected
+// because parallel jobs would cross sessions.
+const BUILTIN_SESSIONS = {
+  codex: {
+    idPatterns: [/"thread_id"\s*:\s*"([^"]+)"/, /\bthread_id[:= ]+([A-Za-z0-9_-]{8,})/],
+    resumeArgs: ['resume', '{id}'], insertAfter: 'exec',
+    // `codex exec resume` rejects exec-only options (e.g. --sandbox, verified
+    // live 2026-12-15) and wants options BEFORE the session id:
+    //   codex exec resume --json --model M <thread_id> "<prompt>"
+    // The resumed thread keeps its original sandbox/approval settings.
+    buildResume(args, id) {
+      const i = args.indexOf('exec');
+      const rest = i >= 0 ? args.slice(i + 1) : args.slice();
+      const keep = [], prompt = [];
+      const keepVal = new Set(['-m', '--model', '-c', '--config']);
+      const dropVal = new Set(['-s', '--sandbox', '-C', '--cd', '--add-dir', '-o', '--output-last-message', '--output-schema', '-i', '--image']);
+      for (let k = 0; k < rest.length; k++) {
+        const a = rest[k];
+        if (prompt.length) { prompt.push(a); continue; }
+        if (a === '--json' || a === '--skip-git-repo-check') keep.push(a);
+        else if (keepVal.has(a)) { keep.push(a); if (k + 1 < rest.length) keep.push(rest[++k]); }
+        else if (dropVal.has(a)) { k++; }
+        else if (a.startsWith('-')) { /* drop unknown exec-only flag */ }
+        else prompt.push(a);
+      }
+      if (!keep.includes('--json')) keep.unshift('--json');
+      return ['exec', 'resume', ...keep, id, ...prompt];
+    },
+  },
+  agy: {
+    idPatterns: [/"conversation_id"\s*:\s*"([^"]+)"/, /\bconversation_id[:= ]+([A-Za-z0-9_-]{8,})/, /\bconversation[:= ]+([A-Za-z0-9_-]{8,})/],
+    resumeArgs: ['--conversation', '{id}'], insertAt: 0,
+  },
+};
+function sessionAdapter(exeBase) {
+  const p = PLUGINS.get(exeBase);
+  if (p && p.session) {
+    return {
+      idPatterns: p.session.idPattern ? [new RegExp(p.session.idPattern)] : [],
+      resumeArgs: p.session.resumeArgs || [],
+      insertAt: p.session.insertAt != null ? p.session.insertAt : 0,
+      insertAfter: p.session.insertAfter || null,
+    };
+  }
+  return BUILTIN_SESSIONS[exeBase] || null;
+}
+function parseSessionId(exeBase, text) {
+  const ad = sessionAdapter(exeBase);
+  if (!ad) return null;
+  for (const re of ad.idPatterns) { const m = text.match(re); if (m) return m[1]; }
+  return null;
+}
+function parseUsage(exeBase, text) {
+  const p = PLUGINS.get(exeBase);
+  const patterns = [];
+  if (p && p.usagePattern) patterns.push(new RegExp(p.usagePattern));
+  patterns.push(/"total_tokens"\s*:\s*(\d+)/, /\btokens? used[:= ]+([\d,]+)/i);
+  for (const re of patterns) { const m = text.match(re); if (m) return parseInt(String(m[1]).replace(/,/g, ''), 10); }
+  return null;
 }
 
 // ---------- helpers ----------
@@ -111,9 +244,13 @@ function audit(entry) {
   auditQueue = auditQueue.then(async () => { await rotateAuditIfNeeded(); await fs.promises.appendFile(AUDIT_PATH, line); }).catch(() => {});
 }
 
-function tokenRole(req) {
+function tokenRole(req, url) {
   const h = req.headers['authorization'] || '';
-  const given = h.startsWith('Bearer ') ? h.slice(7) : '';
+  let given = h.startsWith('Bearer ') ? h.slice(7) : '';
+  // Query token accepted ONLY for the dashboard page (phone browsers cannot
+  // set headers); the page strips it from the URL on load. Use the readonly
+  // token for this, never the full token.
+  if (!given && url && url.pathname === '/dashboard') given = url.searchParams.get('token') || '';
   const a = crypto.createHash('sha256').update(given).digest();
   const eq=(t)=>!!t&&crypto.timingSafeEqual(a,crypto.createHash('sha256').update(t).digest());
   if (eq(cfg.token)) return 'full';
@@ -287,18 +424,21 @@ async function handleWrite(req, res) {
     try{ await fh.write(buf,0,buf.length,body.offset); } finally{ await fh.close(); }
     const st2=await fs.promises.stat(abs);
     audit({op:'write-offset',root:root.name,path:body.path,bytes:buf.length,offset:body.offset,ok:true});
+    emitEvent('file.changed',{root:root.name,path:body.path,via:'write-offset',bytes:buf.length});
     return send(res,200,{ok:true,root:root.name,path:body.path,bytes:buf.length,offset:body.offset,size:st2.size});
   }
   if (body.append === true) {
     await fs.promises.appendFile(abs, buf);
     const st2 = await fs.promises.stat(abs);
     audit({ op: 'write-append', root: root.name, path: body.path, bytes: buf.length, ok: true });
+    emitEvent('file.changed',{root:root.name,path:body.path,via:'write-append',bytes:buf.length});
     return send(res, 200, { ok: true, root: root.name, path: body.path, bytes: buf.length, size: st2.size });
   }
   const tmp = abs + '.junolink-tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
   await fs.promises.writeFile(tmp, buf);
   await fs.promises.rename(tmp, abs);
   audit({ op: 'write', root: root.name, path: body.path, bytes: buf.length, ok: true });
+  emitEvent('file.changed',{root:root.name,path:body.path,via:'write',bytes:buf.length});
   return send(res, 200, { ok: true, root: root.name, path: body.path, bytes: buf.length });
 }
 
@@ -311,20 +451,49 @@ async function handleExec(req, res) {
   if (!root) return send(res, 404, { error: 'unknown root' });
   const exe = String(body.command || '');
   const exeBase = path.basename(exe).toLowerCase().replace(/\.exe$/, '');
-  const argv = EXEC_COMMANDS.get(exeBase) || (EXEC_ALLOWLIST.has(exeBase) ? [exe] : null);
+  const plugin = PLUGINS.get(exeBase) || null;
+  const argv = EXEC_COMMANDS.get(exeBase) || (plugin ? plugin.command : null) || (EXEC_ALLOWLIST.has(exeBase) ? [exe] : null);
   if (!exe || !argv) {
     audit({ op: 'exec', root: root.name, command: exe, ok: false, reason: 'not on allowlist' });
     return send(res, 403, { error: `executable not on allowlist: ${exeBase}` });
   }
-  const args = Array.isArray(body.args) ? body.args.map(String) : [];
+  let args = Array.isArray(body.args) ? body.args.map(String) : [];
+  // Session safety: never resume "most recent" — parallel jobs cross sessions.
+  if (args.includes('--last') || args.includes('--continue')) {
+    audit({ op: 'exec', root: root.name, command: exe, ok: false, reason: 'implicit session resume forbidden' });
+    return send(res, 400, { error: '--last/--continue are forbidden (parallel jobs would cross sessions); pass body.session={id,turns} with the stored session id' });
+  }
+  // Session resume by explicit id. Turns cap: at SESSION_MAX_TURNS the resume
+  // is dropped and a fresh session starts (history is re-billed every turn).
+  let sessionInfo = null;
+  if (body.session && body.session.id) {
+    const turns = parseInt(body.session.turns, 10) || 0;
+    const ad = sessionAdapter(exeBase);
+    if (!ad || !ad.resumeArgs.length) return send(res, 400, { error: `no session adapter for ${exeBase}` });
+    if (turns >= SESSION_MAX_TURNS) {
+      sessionInfo = { id: null, turns: 0, reset: true, resetReason: `session turn cap ${SESSION_MAX_TURNS} reached; starting fresh` };
+    } else {
+      if (ad.buildResume) {
+        args = ad.buildResume(args, String(body.session.id));
+      } else {
+        const resume = ad.resumeArgs.map((a) => a.replace('{id}', String(body.session.id)));
+        let at = ad.insertAt != null ? ad.insertAt : 0;
+        if (ad.insertAfter) { const i = args.indexOf(ad.insertAfter); at = i >= 0 ? i + 1 : 0; }
+        args = [...args.slice(0, at), ...resume, ...args.slice(at)];
+      }
+      sessionInfo = { id: String(body.session.id), turns };
+    }
+  }
   let cwdAbs = root.real;
   if (body.cwd) { cwdAbs = resolveInRoot(root, body.cwd); if(!cwdAbs) return send(res,403,{error:'cwd outside root'}); }
   const job = createJob(root, exe, argv, args, cwdAbs, body.verify||null);
+  job.session = sessionInfo;
+  job.autoVerify = body.autoVerify !== false;
   const danger = dangerousPattern(exe,args);
-  if (DANGEROUS_APPROVAL && danger && body.approved!==true) { job.status='awaiting-approval'; job.danger=danger; audit({op:'exec-awaiting-approval',job:job.id,danger}); return send(res,202,{ok:true,jobId:job.id,status:job.status,danger}); }
-  job.status='queued'; pumpQueue();
+  if (DANGEROUS_APPROVAL && danger && body.approved!==true) { job.status='awaiting-approval'; job.danger=danger; audit({op:'exec-awaiting-approval',job:job.id,danger}); emitEvent('job.awaiting-approval',{jobId:job.id,command:exe,root:root.name,danger}); return send(res,202,{ok:true,jobId:job.id,status:job.status,danger}); }
+  job.status='queued'; emitEvent('job.queued',{jobId:job.id,command:exe,root:root.name,cwd:cwdAbs,sessionId:sessionInfo&&sessionInfo.id||null,sessionReset:!!(sessionInfo&&sessionInfo.reset)}); pumpQueue();
   audit({ op: 'exec-start', root: root.name, command: exe, job: job.id, args });
-  return send(res, 202, { ok: true, jobId: job.id, status: job.status, queuePosition: queuePosition(job) });
+  return send(res, 202, { ok: true, jobId: job.id, status: job.status, queuePosition: queuePosition(job), session: sessionInfo });
 }
 
 // Exec runs as background jobs: POST /exec returns a job id immediately and
@@ -342,7 +511,10 @@ function pruneJobs() {
 }
 
 const DANGER_PATTERNS=[/\brm\s+-[a-z]*r[a-z]*f/i,/\bRemove-Item\b[^\n]*-Recurse/i,/\bdel\s+\/[sq]/i,/\brmdir\s+\/s/i,/\bgit\s+clean\s+-[a-z]*f/i,/\bgit\s+reset\s+--hard/i,/\bformat\s+[a-z]:/i,/\bshutdown\b/i,/\bDROP\s+(TABLE|DATABASE)\b/i];
-function dangerousPattern(exe,args){ const t=exe+' '+args.join(' '); const m=DANGER_PATTERNS.find(r=>r.test(t)); return m?String(m):null; }
+function dangerousPattern(exe,args){ const t=exe+' '+args.join(' ');
+  const extra=[]; const p=PLUGINS.get(path.basename(exe).toLowerCase().replace(/\.exe$/,''));
+  if(p&&Array.isArray(p.dangerousPatterns)) for(const pat of p.dangerousPatterns){ try{extra.push(new RegExp(pat,'i'));}catch(_){} }
+  const m=[...DANGER_PATTERNS,...extra].find(r=>r.test(t)); return m?String(m):null; }
 function queuePosition(job){ const q=[...JOBS.values()].filter(j=>j.status==='queued'); const i=q.indexOf(job); return i<0?0:i+1; }
 function pumpQueue(){
   for(const job of JOBS.values()){
@@ -353,27 +525,32 @@ function pumpQueue(){
   }
 }
 function recordQuota(job){
-  const w=METRICS.workers[job.command]||(METRICS.workers[job.command]={jobs:0,ok:0,fail:0,totalMs:0,lastAt:null});
+  const w=METRICS.workers[job.command]||(METRICS.workers[job.command]={jobs:0,ok:0,fail:0,totalMs:0,lastAt:null,tokens:0});
   w.jobs++; if(job.code===0&&job.status==='done')w.ok++;else w.fail++;
+  if(job.usageTokens) w.tokens=(w.tokens||0)+job.usageTokens;
   w.totalMs+=Math.max(0,(job.finishedAt||Date.now())-(job.startedAt||Date.now())); w.lastAt=new Date().toISOString();
+  emitEvent('quota.updated',{jobId:job.id,command:job.command,worker:{...w},usageTokens:job.usageTokens||null});
 }
 function createJob(root, exe, argv, args, cwdAbs, verify) {
   const id = 'job-'+Date.now().toString(36)+'-'+(++jobSeq);
   const job = { id, status:'queued', root:root.name, command:exe, args, argv, cwd:cwdAbs||root.real,
     group:cwdAbs||root.real, verify:verify||null, verifyResult:null, danger:null,
     code:null, stdoutChunks:[], stderrChunks:[], stdoutBytes:0, stderrBytes:0, error:null, child:null,
+    session:null, sessionId:null, sessionTurns:0, usageTokens:null, autoVerify:true, gitBefore:null,
     startedAt:null, finishedAt:null, queuedAt:Date.now(), listeners:new Set() };
   JOBS.set(id,job); pruneJobs(); return job;
 }
 function launchJob(job) {
   const root={name:job.root}; const exe=job.command; const argv=job.argv; const args=job.args; const id=job.id;
   job.status='running'; job.startedAt=Date.now();
+  job.gitBefore = gitSnapshot(job.cwd);
+  emitEvent('job.running',{jobId:job.id,command:exe,root:job.root,cwd:job.cwd});
   let child;
   try {
     child = spawn(argv[0], [...argv.slice(1), ...args], { cwd: job.cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     job.status = 'error'; job.error = String(e.message).slice(0, 500); job.finishedAt = Date.now();
-    audit({ op: 'exec', root: root.name, command: exe, job: id, ok: false, reason: 'spawn failed' }); job.finishedAt=Date.now(); recordQuota(job); pumpQueue(); return job;
+    audit({ op: 'exec', root: root.name, command: exe, job: id, ok: false, reason: 'spawn failed' }); job.finishedAt=Date.now(); emitEvent('job.error',{jobId:id,command:exe,error:job.error}); recordQuota(job); pumpQueue(); return job;
   }
   job.child = child;
   const CAP = cfg.execOutputCapBytes || 2 * 1024 * 1024;
@@ -403,7 +580,19 @@ function launchJob(job) {
       job.status = 'done'; job.code = typeof code === 'number' ? code : 0; job.finishedAt = Date.now();
     }
     audit({ op: 'exec', root: root.name, command: exe, job: id, ok: job.code === 0, code: job.code });
-    recordQuota(job); runVerify(job); pumpQueue();
+    // Session id + usage capture from worker output (stored on the job so the
+    // next dispatch can resume by explicit id).
+    try {
+      const text = Buffer.concat(job.stdoutChunks).toString('utf8') + '\n' + Buffer.concat(job.stderrChunks).toString('utf8');
+      const exeBase = path.basename(exe).toLowerCase().replace(/\.exe$/, '');
+      job.sessionId = parseSessionId(exeBase, text) || (job.session && job.session.id) || null;
+      job.sessionTurns = ((job.session && job.session.turns) || 0) + 1;
+      job.usageTokens = parseUsage(exeBase, text);
+    } catch (_) {}
+    emitEvent(job.status==='done'?'job.done':'job.'+job.status,{jobId:id,command:exe,root:root.name,code:job.code,sessionId:job.sessionId,sessionTurns:job.sessionTurns,usageTokens:job.usageTokens});
+    recordQuota(job);
+    runAutoVerify(job).catch((e)=>{ job.verifyResult={ok:false,verdict:'fail',reasons:['verify crashed: '+String(e.message).slice(0,200)],at:new Date().toISOString()}; emitEvent('verify.done',{jobId:id,verdict:'fail',ok:false,reasons:job.verifyResult.reasons}); });
+    pumpQueue();
     for (const fn of job.listeners) { try { fn('end', null); } catch (_) {} }
   });
   return job;
@@ -430,12 +619,14 @@ function handleExecStatus(req, res, url) {
     stdoutBytes: job.stdoutBytes, stderrBytes: job.stderrBytes,
     stdoutTruncated: out.truncated, stderrTruncated: err.truncated,
     startedAt: job.startedAt, finishedAt: job.finishedAt, queuedAt: job.queuedAt, cwd: job.cwd, danger: job.danger, verifyResult: job.verifyResult, queuePosition: queuePosition(job),
+    sessionId: job.sessionId, sessionTurns: job.sessionTurns, session: job.session, usageTokens: job.usageTokens,
   });
 }
 function handleExecList(req, res) {
   const jobs = [...JOBS.values()].map((j) => ({
     jobId: j.id, status: j.status, command: j.command, root: j.root,
     code: j.code, startedAt: j.startedAt, finishedAt: j.finishedAt, queuedAt:j.queuedAt, cwd:j.cwd, danger:j.danger,
+    sessionId:j.sessionId, sessionTurns:j.sessionTurns, verdict:j.verifyResult?j.verifyResult.verdict:null,
     stdoutBytes: j.stdoutBytes, stderrBytes: j.stderrBytes,
   }));
   return send(res, 200, { ok: true, jobs });
@@ -449,7 +640,7 @@ async function handleExecCancel(req, res) {
   if (!['running','queued','awaiting-approval'].includes(job.status)) return send(res, 200, { ok: true, jobId: job.id, status: job.status, alreadyFinished: true });
   job.status = 'cancelled'; job.finishedAt = Date.now();
   try { if (job.child) job.child.kill(); } catch (_) {} pumpQueue();
-  audit({ op: 'exec-cancel', job: job.id, ok: true });
+  audit({ op: 'exec-cancel', job: job.id, ok: true }); emitEvent('job.cancelled',{jobId:job.id,command:job.command});
   return send(res, 200, { ok: true, jobId: job.id, status: job.status });
 }
 
@@ -473,26 +664,154 @@ function handleExecStream(req, res, url) {
   req.on('close', cleanup);
 }
 
-function runVerify(job){
-  const v=job.verify||VERIFY_CFG; if(!v||!v.command) return;
-  const base=path.basename(String(v.command)).toLowerCase().replace(/\.exe$/,'');
-  const argv=EXEC_COMMANDS.get(base)||(EXEC_ALLOWLIST.has(base)?[String(v.command)]:null);
-  if(!argv){ job.verifyResult={ok:false,error:'verify command not allowlisted'}; return; }
-  const args=Array.isArray(v.args)?v.args.map(String):[];
-  try{
-    const c=spawn(argv[0],[...argv.slice(1),...args],{cwd:job.cwd,windowsHide:true,stdio:['ignore','pipe','pipe']});
-    let out=''; c.stdout.on('data',d=>{out+=d;}); c.stderr.on('data',d=>{out+=d;});
-    const t=setTimeout(()=>{try{c.kill();}catch(_){}},60000);
-    c.on('close',code=>{clearTimeout(t); job.verifyResult={ok:code===0,code,output:out.slice(-4000),at:new Date().toISOString()}; audit({op:'verify',job:job.id,ok:code===0,code});});
-    c.on('error',e=>{job.verifyResult={ok:false,error:String(e.message).slice(0,300)};});
-  }catch(e){ job.verifyResult={ok:false,error:String(e.message).slice(0,300)}; }
+// ---------- v0.6: auto-verify (diff summary + test probe + verdict) ----------
+function gitArgv() { return EXEC_COMMANDS.get('git') || ['git']; }
+function runFixed(argv, args, cwd, timeoutMs) {
+  return new Promise((resolve) => {
+    let out = '', err = '', done = false;
+    let c;
+    try { c = spawn(argv[0], [...argv.slice(1), ...args], { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (e) { return resolve({ code: -1, stdout: '', stderr: String(e.message) }); }
+    const cap = (s) => (s.length > 200000 ? s.slice(-200000) : s);
+    c.stdout.on('data', (d) => { out = cap(out + d); });
+    c.stderr.on('data', (d) => { err = cap(err + d); });
+    const t = setTimeout(() => { try { c.kill(); } catch (_) {} }, timeoutMs || 60000);
+    c.on('error', (e) => { if (!done) { done = true; clearTimeout(t); resolve({ code: -1, stdout: out, stderr: err + e.message }); } });
+    c.on('close', (code) => { if (!done) { done = true; clearTimeout(t); resolve({ code: typeof code === 'number' ? code : -1, stdout: out, stderr: err }); } });
+  });
+}
+function gitSnapshot(cwd) {
+  // Synchronous, short, read-only: baseline so the diff summary attributes
+  // only what this job changed, not pre-existing dirt.
+  try {
+    const argv = gitArgv();
+    const st = spawnSync(argv[0], [...argv.slice(1), 'status', '--porcelain'], { cwd, timeout: 5000, encoding: 'utf8', windowsHide: true });
+    if (st.status !== 0) return null;
+    const ns = spawnSync(argv[0], [...argv.slice(1), 'diff', '--numstat', 'HEAD'], { cwd, timeout: 5000, encoding: 'utf8', windowsHide: true });
+    const files = {};
+    for (const line of String(st.stdout || '').split('\n')) {
+      if (line.length > 3) files[line.slice(3).trim()] = line.slice(0, 2);
+    }
+    const numstat = {};
+    for (const line of String(ns.stdout || '').split('\n')) {
+      const m = line.match(/^(\d+|-)\t(\d+|-)\t(.+)$/);
+      if (m) numstat[m[3]] = { ins: m[1] === '-' ? null : +m[1], del: m[2] === '-' ? null : +m[2] };
+    }
+    return { files, numstat };
+  } catch (_) { return null; }
+}
+function diffSummary(before, after) {
+  if (!after) return null;
+  const changed = [];
+  const names = new Set([...Object.keys(after.files), ...Object.keys(before ? before.files : {})]);
+  for (const name of names) {
+    const b = before ? before.files[name] : undefined;
+    const a = after.files[name];
+    const bn = before ? before.numstat[name] : undefined;
+    const an = after.numstat[name];
+    if (b === a && JSON.stringify(bn) === JSON.stringify(an)) continue;
+    changed.push({ file: name, status: a || 'clean-now', insertions: an ? an.ins : null, deletions: an ? an.del : null });
+  }
+  changed.sort((x, y) => x.file.localeCompare(y.file));
+  return {
+    changedFiles: changed.slice(0, 100), changedCount: changed.length,
+    insertions: changed.reduce((n, c) => n + (c.insertions || 0), 0),
+    deletions: changed.reduce((n, c) => n + (c.deletions || 0), 0),
+    preExistingDirty: before ? Object.keys(before.files).length : 0,
+  };
+}
+function detectTest(cwd) {
+  try {
+    const pkgPath = path.join(cwd, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const t = pkg.scripts && pkg.scripts.test;
+      if (t && !/no test specified/i.test(t)) return { kind: 'npm-test', script: String(t).slice(0, 200) };
+    }
+  } catch (_) {}
+  for (const d of ['tests', 'test']) {
+    try {
+      const dir = path.join(cwd, d);
+      if (fs.statSync(dir).isDirectory()) {
+        const files = fs.readdirSync(dir).filter((f) => /\.(test|spec)\.(js|mjs|cjs)$/.test(f));
+        if (files.length) return { kind: 'node-test', dir: d, files: files.slice(0, 20) };
+        const py = fs.readdirSync(dir).filter((f) => /^test_.*\.py$/.test(f));
+        if (py.length) return { kind: 'pytest', dir: d, files: py.slice(0, 20) };
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+async function runAutoVerify(job) {
+  const explicit = job.verify || VERIFY_CFG;
+  if (!AUTO_VERIFY && !explicit) return;
+  if (job.autoVerify === false && !explicit) return;
+  const exeBase = path.basename(job.command).toLowerCase().replace(/\.exe$/, '');
+  const reasons = [];
+  if (job.status !== 'done' || job.code !== 0) reasons.push(`job ${job.status} code=${job.code}`);
+  // 1) git diff summary vs pre-job snapshot
+  const after = gitSnapshot(job.cwd);
+  const diff = diffSummary(job.gitBefore, after);
+  // 2) explicit verify command (v0.5 behavior, kept)
+  let explicitResult = null;
+  if (explicit && explicit.command) {
+    const base = path.basename(String(explicit.command)).toLowerCase().replace(/\.exe$/, '');
+    const plugin = PLUGINS.get(base);
+    const argv = EXEC_COMMANDS.get(base) || (plugin ? plugin.command : null) || (EXEC_ALLOWLIST.has(base) ? [String(explicit.command)] : null);
+    if (!argv) { explicitResult = { ok: false, error: 'verify command not allowlisted' }; reasons.push('explicit verify not allowlisted'); }
+    else {
+      const r = await runFixed(argv, Array.isArray(explicit.args) ? explicit.args.map(String) : [], job.cwd, cfg.verifyTimeoutMs || 120000);
+      explicitResult = { ok: r.code === 0, code: r.code, output: (r.stdout + r.stderr).slice(-4000) };
+      if (r.code !== 0) reasons.push(`explicit verify failed code=${r.code}`);
+    }
+  }
+  // 3) auto-detected tests, worker jobs only (a git-status job must not run suites)
+  let test = null;
+  if (!explicit && (VERIFY_WORKERS.has(exeBase) || PLUGINS.has(exeBase))) {
+    const det = detectTest(job.cwd);
+    if (det) {
+      let r;
+      if (det.kind === 'npm-test') {
+        // Fixed command string; the script itself comes from package.json.
+        r = process.platform === 'win32'
+          ? await runFixed(['cmd.exe'], ['/d', '/s', '/c', 'npm test --silent'], job.cwd, cfg.verifyTimeoutMs || 180000)
+          : await runFixed(['npm'], ['test', '--silent'], job.cwd, cfg.verifyTimeoutMs || 180000);
+      } else if (det.kind === 'node-test') {
+        r = await runFixed([process.execPath], ['--test', det.dir], job.cwd, cfg.verifyTimeoutMs || 180000);
+      } else {
+        r = await runFixed([process.platform === 'win32' ? 'python' : 'python3'], ['-m', 'pytest', '-q', det.dir], job.cwd, cfg.verifyTimeoutMs || 180000);
+      }
+      const out = (r.stdout + '\n' + r.stderr);
+      test = { detected: det, ok: r.code === 0, code: r.code, outputTail: out.slice(-4000) };
+      if (r.code !== 0) {
+        const failLines = out.split('\n').filter((l) => /fail|error|✗|not ok/i.test(l)).slice(0, 10);
+        reasons.push(`tests failed (${det.kind}) code=${r.code}` + (failLines.length ? ': ' + failLines.join(' | ').slice(0, 500) : ''));
+      }
+    }
+  }
+  const ok = reasons.length === 0;
+  job.verifyResult = {
+    ok, verdict: ok ? 'pass' : 'fail', reasons,
+    diff, test, explicitVerify: explicitResult,
+    // backward-compat fields
+    code: explicitResult ? explicitResult.code : (test ? test.code : job.code),
+    output: explicitResult ? explicitResult.output : (test ? test.outputTail : ''),
+    at: new Date().toISOString(),
+  };
+  audit({ op: 'verify', job: job.id, ok, verdict: job.verifyResult.verdict });
+  emitEvent('verify.done', {
+    jobId: job.id, command: job.command, verdict: job.verifyResult.verdict, ok,
+    reasons, changedCount: diff ? diff.changedCount : null,
+    changedFiles: diff ? diff.changedFiles.slice(0, 20).map((c) => c.file) : null,
+    testKind: test ? test.detected.kind : null,
+  });
 }
 async function handleApprove(req,res){
   let body; try{body=JSON.parse((await readBody(req)).toString('utf8'));}catch(_){return send(res,400,{error:'invalid JSON'});}
   const job=JOBS.get(String(body.job||'')); if(!job) return send(res,404,{error:'unknown job'});
   if(job.status!=='awaiting-approval') return send(res,200,{ok:true,jobId:job.id,status:job.status});
-  if(body.approve===false){ job.status='cancelled'; job.finishedAt=Date.now(); audit({op:'exec-rejected',job:job.id}); return send(res,200,{ok:true,jobId:job.id,status:job.status}); }
-  job.status='queued'; audit({op:'exec-approved',job:job.id}); pumpQueue();
+  if(body.approve===false){ job.status='cancelled'; job.finishedAt=Date.now(); audit({op:'exec-rejected',job:job.id}); emitEvent('job.rejected',{jobId:job.id,command:job.command}); return send(res,200,{ok:true,jobId:job.id,status:job.status}); }
+  job.status='queued'; audit({op:'exec-approved',job:job.id}); emitEvent('job.approved',{jobId:job.id,command:job.command}); emitEvent('job.queued',{jobId:job.id,command:job.command,root:job.root}); pumpQueue();
   return send(res,200,{ok:true,jobId:job.id,status:job.status});
 }
 function certDaysLeft(){
@@ -509,11 +828,67 @@ function statusObj(){
     runningJobs:jobs.filter(j=>j.status==='running').length,queuedJobs:jobs.filter(j=>j.status==='queued').length,
     awaitingApproval:jobs.filter(j=>j.status==='awaiting-approval').length,
     certDaysLeft:certDaysLeft(),memoryMB:Math.round(process.memoryUsage().rss/1048576),
+    readonlyEnabled:!!(cfg.readonlyToken&&cfg.readonlyToken.length>=16),eventSeq,plugins:[...PLUGINS.keys()],
+    sessionMaxTurns:SESSION_MAX_TURNS,autoVerify:AUTO_VERIFY,
     metrics:METRICS,configReloadedAt:CONFIG_RELOADED_AT,configReloadNote:CONFIG_RELOAD_NOTE};
 }
 function handleDashboard(req,res){
-  const html='<!doctype html><meta charset=utf-8><title>JunoLink</title><body style="font-family:system-ui;margin:2rem"><h1>JunoLink v'+VERSION+'</h1><pre>'+JSON.stringify(statusObj(),null,2).replace(/</g,'&lt;')+'</pre></body>';
-  res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}); res.end(html);
+  // Responsive read-only status page for phones. Open with the READONLY token:
+  //   /dashboard?token=<readonlyToken>
+  // The page strips the token from the URL immediately (history hygiene) and
+  // uses it only as an Authorization header for GET /status and /events.
+  // Phone must be on the tailnet (Tailscale app) to reach this at all.
+  const html = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JunoLink v${VERSION}</title>
+<style>
+:root{color-scheme:light dark}*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:16px;background:Canvas;color:CanvasText}
+h1{font-size:20px;margin:0 0 4px}.sub{opacity:.65;font-size:13px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.card{border:1px solid color-mix(in srgb,CanvasText 18%,transparent);border-radius:12px;padding:12px}
+.card .k{font-size:12px;opacity:.65}.card .v{font-size:22px;font-weight:600;margin-top:2px}
+.warn{color:#d97706}.bad{color:#dc2626}.ok{color:#16a34a}
+h2{font-size:15px;margin:20px 0 8px}table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{text-align:left;padding:6px 4px;border-bottom:1px solid color-mix(in srgb,CanvasText 12%,transparent);word-break:break-all}
+.ev{font-size:12px;opacity:.85;padding:4px 0;border-bottom:1px solid color-mix(in srgb,CanvasText 8%,transparent);word-break:break-all}
+</style></head><body>
+<h1>JunoLink v${VERSION}</h1><div class="sub" id="sub">loading…</div>
+<div class="grid" id="cards"></div>
+<h2>Workers / quota</h2><div id="quota">—</div>
+<h2>Recent events</h2><div id="events">—</div>
+<script>
+const q=new URLSearchParams(location.search);
+let tok=q.get('token')||sessionStorage.getItem('jl-token')||'';
+if(q.get('token')){sessionStorage.setItem('jl-token',tok);history.replaceState(null,'',location.pathname);}
+if(!tok){tok=prompt('JunoLink readonly token')||'';sessionStorage.setItem('jl-token',tok);}
+const H={Authorization:'Bearer '+tok};
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function fmtUp(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+h+'h '+m+'m';}
+async function refresh(){
+  try{
+    const st=await (await fetch('/status',{headers:H})).json();
+    document.getElementById('sub').textContent='updated '+new Date().toLocaleTimeString()+' · roots: '+st.roots.map(r=>r.name+(r.write?'(rw)':'(ro)')).join(', ');
+    const cert=st.certDaysLeft;
+    const cards=[
+      ['Uptime',fmtUp(st.uptimeSec),''],
+      ['Running',st.runningJobs,''],['Queued',st.queuedJobs,''],
+      ['Awaiting approval',st.awaitingApproval,st.awaitingApproval?'warn':''],
+      ['Cert days left',cert==null?'n/a':cert,cert!=null&&cert<=14?'bad':'ok'],
+      ['Memory MB',st.memoryMB,''],['Event seq',st.eventSeq,''],
+      ['Readonly token',st.readonlyEnabled?'on':'OFF',st.readonlyEnabled?'ok':'warn'],
+    ];
+    document.getElementById('cards').innerHTML=cards.map(c=>'<div class="card"><div class="k">'+esc(c[0])+'</div><div class="v '+c[2]+'">'+esc(c[1])+'</div></div>').join('');
+    const w=(st.metrics&&st.metrics.workers)||{};
+    const rows=Object.entries(w).map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+v.jobs+' jobs</td><td>'+v.ok+' ok / '+v.fail+' fail</td><td>'+(v.tokens||0)+' tok</td></tr>').join('');
+    document.getElementById('quota').innerHTML=rows?'<table>'+rows+'</table>':'no worker jobs yet';
+    const ev=await (await fetch('/events?since='+Math.max(0,(st.eventSeq||0)-30),{headers:H})).json();
+    document.getElementById('events').innerHTML=(ev.events||[]).slice().reverse().map(e=>'<div class="ev">#'+e.seq+' '+esc(e.t.slice(11,19))+' <b>'+esc(e.type)+'</b> '+esc(e.jobId||e.path||e.command||'')+(e.verdict?' verdict='+esc(e.verdict):'')+'</div>').join('')||'none';
+  }catch(e){document.getElementById('sub').textContent='fetch failed: '+e.message+' (check token / tailnet)';}
+}
+refresh();setInterval(refresh,10000);
+</script></body></html>`;
+  res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}); res.end(html);
 }
 function handleWatch(req,res,url){
   const root=ROOTS.get(url.searchParams.get('root')); if(!root) return send(res,404,{error:'unknown root'});
@@ -578,6 +953,12 @@ function reloadConfig(){
     DANGEROUS_APPROVAL=next.dangerousApproval!==false;
     ALLOWED_SOURCES=Array.isArray(next.allowedSources)?next.allowedSources:null;
     VERIFY_CFG=next.verifyCommand||null;
+    if(next.sessionMaxTurns) SESSION_MAX_TURNS=next.sessionMaxTurns;
+    if(next.eventKeep) EVENT_KEEP=next.eventKeep;
+    AUTO_VERIFY=next.autoVerify!==false;
+    if(Array.isArray(next.verifyWorkers)) VERIFY_WORKERS=new Set(next.verifyWorkers.map(x=>String(x).toLowerCase()));
+    if(next.certWarnDays!=null) CERT_WARN_DAYS=next.certWarnDays;
+    loadPlugins();
     if(Array.isArray(next.execAllowlist)) EXEC_ALLOWLIST=new Set(next.execAllowlist.map(s=>String(s).toLowerCase()));
     cfg={...cfg,...next,token:cfg.token,port:cfg.port,tls:cfg.tls,roots:cfg.roots};
     CONFIG_RELOADED_AT=new Date().toISOString(); audit({op:'config-reload',ok:true}); pumpQueue();
@@ -589,7 +970,7 @@ async function handler(req, res) {
   res.on('error', () => {});
   try {
     const url = new URL(req.url, 'http://localhost');
-    const role=tokenRole(req);
+    const role=tokenRole(req,url);
     if (!role) { METRICS.authFailures++; audit({ op: 'auth', ok: false, from: req.socket.remoteAddress }); return send(res, 401, { error: 'unauthorized' }); }
     const src=String(req.socket.remoteAddress||'').replace(/^::ffff:/,'');
     METRICS.sources[src]=(METRICS.sources[src]||0)+1;
@@ -631,6 +1012,8 @@ async function handler(req, res) {
     if (req.method === 'GET' && url.pathname === '/watch') return handleWatch(req,res,url);
     if (req.method === 'GET' && url.pathname === '/stat') { const root=ROOTS.get(url.searchParams.get('root')); if(!root) return send(res,404,{error:'unknown root'}); return handleStat(res,root,url.searchParams.get('path')||''); }
     if (req.method === 'GET' && url.pathname === '/quota') return send(res,200,{ok:true,workers:METRICS.workers});
+    if (req.method === 'GET' && url.pathname === '/events') return handleEvents(req,res,url);
+    if (req.method === 'GET' && url.pathname === '/plugins') return send(res,200,{ok:true,plugins:[...PLUGINS.values()].map(p=>({name:p.name,description:p.description||null,session:!!(p.session&&p.session.resumeArgs),usage:!!p.usagePattern}))});
     if (req.method === 'POST' && url.pathname === '/exec/approve') return handleApprove(req,res);
     if (req.method === 'POST' && url.pathname === '/screenshot') return handleScreenshot(req,res);
     if (req.method === 'POST' && url.pathname === '/notify') return handleNotify(req,res);
@@ -757,8 +1140,51 @@ server.maxConnections = cfg.maxConnections || 64;
 server.on('error', (e) => console.error('[junolink] server error:', e.message));
 pruneBackups();
 try{ let _ct=null; fs.watch(configPath,()=>{clearTimeout(_ct);_ct=setTimeout(reloadConfig,500);}); }catch(_){}
+// v0.6: global file-change events per root (coalesced, skip-dirs honored) and
+// certificate-expiry warnings into the event bus.
+function startEventWatchers() {
+  if (!EVENT_WATCH) return;
+  for (const root of ROOTS.values()) {
+    const pending = new Map();
+    let timer = null;
+    const flush = () => {
+      timer = null;
+      let n = 0;
+      for (const [p, ev] of pending) {
+        if (n++ >= 50) break;
+        emitEvent('file.changed', { root: root.name, path: p, via: 'watch', change: ev });
+      }
+      if (pending.size > 50) emitEvent('file.changed', { root: root.name, path: null, via: 'watch', coalesced: pending.size - 50 });
+      pending.clear();
+    };
+    try {
+      fs.watch(root.real, { recursive: true }, (ev, fn) => {
+        if (!fn) return;
+        const rel = String(fn).split(path.sep).join('/');
+        const parts = rel.split('/');
+        if (parts.some((p) => SKIP_DIRS.has(p))) return;
+        if (/junolink-audit\.log/.test(rel) || /\.junolink-tmp-/.test(rel)) return;
+        pending.set(rel, ev);
+        if (!timer) timer = setTimeout(flush, 1000);
+      });
+    } catch (e) { console.error('[junolink] event watch failed for root ' + root.name + ': ' + e.message); }
+  }
+}
+let lastCertWarnDay = null;
+function checkCertWarning() {
+  const d = certDaysLeft();
+  if (d == null) return;
+  const today = new Date().toISOString().slice(0, 10);
+  if (d <= CERT_WARN_DAYS && lastCertWarnDay !== today) {
+    lastCertWarnDay = today;
+    emitEvent('cert.warning', { certDaysLeft: d, threshold: CERT_WARN_DAYS });
+    audit({ op: 'cert-warning', certDaysLeft: d });
+  }
+}
 resolveBindAddress().then(({ bind, wantTailscale, fallback }) => {
   listenOn(bind, { rebind: false });
+  emitEvent('bridge.started',{version:VERSION,bind,port:PORT,plugins:[...PLUGINS.keys()]});
+  startEventWatchers(); checkCertWarning(); setInterval(checkCertWarning,3600000).unref?.();
   if (wantTailscale && fallback) watchAndRebindFromLocalhost();
 }).catch((e) => {
   console.error('[junolink] failed to resolve bind address: ' + (e && e.message ? e.message : e));

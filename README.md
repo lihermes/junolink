@@ -58,6 +58,8 @@ All endpoints require `Authorization: Bearer <token>`. File endpoints take a `ro
 | `POST /exec/approve` | Approve/reject a job held by the dangerous-command guard |
 | `GET /watch?root=&path=` | SSE file-change events inside a root |
 | `GET /status` / `GET /dashboard` / `GET /metrics` / `GET /quota` | Health, cert days left, queue, per-worker usage |
+| `GET /events?since=<seq>&wait=<sec>` | Unified event log (job lifecycle, verify verdicts, file changes, approvals, cert warnings, quota); monotonic seq, optional long-poll |
+| `GET /plugins` | Loaded worker plugins (see `plugins/README.md`) |
 | `GET /stat?root=&path=` | File size + sha256 (resumable upload check) |
 | `POST /screenshot` / `POST /notify` | Windows screenshot (base64 PNG) / balloon notification |
 
@@ -107,3 +109,32 @@ MIT
 - **Config hot reload**: most settings reload on file change; token/port/tls/roots still need a restart.
 - **Backup rotation**: `junolink.js.bak*` pruned to `backupKeep` (default 5) at startup.
 - Multi-node design notes: see `docs/multi-node.md` (design only).
+
+## v0.6.0
+
+- **Worker session keep**: dispatch with `session:{id,turns}` to resume a
+  coding agent by explicit stored id — codex via `exec resume <thread_id>`
+  (captured from `codex exec --json`), agy via `--conversation <id>`, plugins
+  via their adapter. `--last`/`--continue` are rejected (parallel jobs would
+  cross sessions). Sessions reset after `sessionMaxTurns` (default 10).
+  Job status returns `sessionId`/`sessionTurns`/`usageTokens`.
+- **Event bus**: `GET /events?since=<seq>` (+ `wait` long-poll) streams
+  `job.queued/running/done`, `verify.done`, `file.changed` (bridge writes and
+  watched roots), `job.awaiting-approval`, `cert.warning`, `quota.updated`.
+  Monotonic seq, newest `eventKeep` (500) retained; `truncated` flags gaps.
+- **Auto-verify**: after a worker job, the bridge diffs git against a pre-job
+  snapshot (changed files, insertions/deletions), auto-detects tests
+  (`package.json` test script, `tests/`/`test/` node or pytest) and stores a
+  structured `verifyResult {verdict: pass|fail, reasons, diff, test}`.
+  Explicit per-job `verify` still works and takes precedence.
+- **Phone status page**: responsive `/dashboard` (uptime, queue, cert days,
+  quota, recent events). Open it with the **readonly** token:
+  `/dashboard?token=<readonlyToken>` — the page strips the token from the URL
+  immediately; write endpoints return 403 for that token. Your phone must be
+  on the tailnet (Tailscale app) to reach it.
+- **Plugins**: one JSON file in `plugins/` adds a worker CLI (command argv,
+  session-id pattern + resume args, usage pattern, dangerous patterns) with
+  no core change. Kimi/Cursor templates included, marked unverified.
+- **Install package**: `install.ps1` / `install.sh` generate a config with
+  random full + readonly tokens (UTF-8, no BOM), optionally register a logon
+  scheduled task for the watchdog. Existing configs are never overwritten.

@@ -1,0 +1,12 @@
+{
+  "name": "cursor",
+  "description": "Cursor CLI / cursor-agent (TEMPLATE - verify flags against cursor-agent --help before use)",
+  "command": ["cursor-agent"],
+  "session": {
+    "idPattern": "chat[_-]?id[\"':= ]+([A-Za-z0-9_-]+)",
+    "resumeArgs": ["--resume", "{id}"],
+    "insertAt": 0
+  },
+  "usagePattern": "total_tokens[\"':= ]+(\\d+)",
+  "dangerousPatterns": []
+}
