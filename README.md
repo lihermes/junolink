@@ -79,3 +79,14 @@ See `config.example.json`. Key fields: `token`, `port`, `bind` (`"tailscale"`, `
 ## License
 
 MIT
+
+## v0.4.1 (2026-12-15)
+
+- Async file operations: list/read/search no longer block the event loop (the old sync search could wedge the whole bridge).
+- Job management: `GET /exec/list`, `POST /exec/cancel`, status polling returns only the output tail by default.
+- Live output streaming: `GET /exec/stream?job=<id>` (Server-Sent Events) replays buffered output, then streams stdout/stderr chunks as they arrive.
+- Binary writes: base64 content with `append` for chunked uploads.
+- `GET /metrics`: request counts, auth failures, running jobs, memory.
+- Audit log rotation: `auditMaxBytes` (default 10 MB) / `auditKeep` (default 5).
+- `junolink-watchdog.js`: health-probe supervisor that restarts the bridge on failure and renews the Tailscale certificate before expiry.
+- Hardened server timeouts and connection limits; stray async faults are logged, never fatal.

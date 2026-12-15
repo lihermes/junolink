@@ -29,7 +29,10 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const VERSION = '0.3.2';
+const VERSION = '0.4.1';
+const STARTED_AT = Date.now();
+const METRICS = { requests: 0, errors: 0, authFailures: 0, byOp: {} };
+function metric(op){ METRICS.requests++; METRICS.byOp[op]=(METRICS.byOp[op]||0)+1; }
 
 // ---------- config ----------
 const configPath = process.argv[2] || path.join(__dirname, 'junolink.config.json');
@@ -84,9 +87,23 @@ for (const r of cfg.roots) {
 }
 
 // ---------- helpers ----------
+let auditQueue = Promise.resolve();
+const AUDIT_MAX_BYTES = cfg.auditMaxBytes || 10 * 1024 * 1024;
+const AUDIT_KEEP = cfg.auditKeep || 5;
+async function rotateAuditIfNeeded() {
+  try {
+    const st = await fs.promises.stat(AUDIT_PATH);
+    if (st.size < AUDIT_MAX_BYTES) return;
+    for (let i = AUDIT_KEEP - 1; i >= 1; i--) {
+      try { await fs.promises.rename(`${AUDIT_PATH}.${i}`, `${AUDIT_PATH}.${i + 1}`); } catch (_) {}
+    }
+    await fs.promises.rename(AUDIT_PATH, `${AUDIT_PATH}.1`);
+  } catch (_) {}
+}
 function audit(entry) {
   if (!AUDIT_PATH) return;
-  try { fs.appendFileSync(AUDIT_PATH, JSON.stringify({ t: new Date().toISOString(), ...entry }) + '\n'); } catch (_) {}
+  const line = JSON.stringify({ t: new Date().toISOString(), ...entry }) + '\n';
+  auditQueue = auditQueue.then(async () => { await rotateAuditIfNeeded(); await fs.promises.appendFile(AUDIT_PATH, line); }).catch(() => {});
 }
 
 function tokenOk(req) {
@@ -162,59 +179,86 @@ function isProbablyText(buf) {
 }
 
 // ---------- handlers ----------
-function handleList(res, root, rel) {
+async function handleList(res, root, rel, url) {
   const abs = resolveInRoot(root, rel);
   if (!abs) return send(res, 403, { error: 'path outside authorized root' });
   let st;
-  try { st = fs.statSync(abs); } catch (_) { return send(res, 404, { error: 'not found' }); }
+  try { st = await fs.promises.stat(abs); } catch (_) { return send(res, 404, { error: 'not found' }); }
   if (!st.isDirectory()) return send(res, 400, { error: 'not a directory' });
-  const entries = fs.readdirSync(abs, { withFileTypes: true }).map((e) => {
+  const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || '1000', 10) || 1000, 1), 5000);
+  const offset = Math.max(parseInt(url.searchParams.get('offset') || '0', 10) || 0, 0);
+  const dirents = await fs.promises.readdir(abs, { withFileTypes: true });
+  dirents.sort((a, b) => a.name.localeCompare(b.name));
+  const page = dirents.slice(offset, offset + limit);
+  const entries = await Promise.all(page.map(async (e) => {
     let size = null, mtime = null;
-    try { const s = fs.statSync(path.join(abs, e.name)); size = s.size; mtime = s.mtime.toISOString(); } catch (_) {}
+    try { const s2 = await fs.promises.stat(path.join(abs, e.name)); size = s2.size; mtime = s2.mtime.toISOString(); } catch (_) {}
     return { name: e.name, type: e.isDirectory() ? 'dir' : 'file', size, mtime };
-  });
+  }));
   audit({ op: 'list', root: root.name, path: rel || '/', ok: true });
-  return send(res, 200, { root: root.name, path: rel || '/', entries });
+  return send(res, 200, { root: root.name, path: rel || '/', entries, total: dirents.length, offset, limit, truncated: offset + entries.length < dirents.length });
 }
 
-function handleRead(res, root, rel) {
+async function handleRead(res, root, rel, url) {
   const abs = resolveInRoot(root, rel);
   if (!abs) return send(res, 403, { error: 'path outside authorized root' });
   let st;
-  try { st = fs.statSync(abs); } catch (_) { return send(res, 404, { error: 'not found' }); }
+  try { st = await fs.promises.stat(abs); } catch (_) { return send(res, 404, { error: 'not found' }); }
   if (!st.isFile()) return send(res, 400, { error: 'not a file' });
-  if (st.size > MAX_READ) return send(res, 413, { error: `file larger than maxReadBytes (${MAX_READ})` });
-  const buf = fs.readFileSync(abs);
-  audit({ op: 'read', root: root.name, path: rel, bytes: buf.length, ok: true });
-  if (isProbablyText(buf)) return send(res, 200, { root: root.name, path: rel, encoding: 'utf8', content: buf.toString('utf8') });
-  return send(res, 200, { root: root.name, path: rel, encoding: 'base64', content: buf.toString('base64') });
+  const offset = Math.max(parseInt(url.searchParams.get('offset') || '0', 10) || 0, 0);
+  const want = parseInt(url.searchParams.get('length') || '0', 10) || 0;
+  const length = want > 0 ? Math.min(want, MAX_READ) : MAX_READ;
+  if (offset === 0 && st.size > MAX_READ && !want) return send(res, 413, { error: `file larger than maxReadBytes (${MAX_READ}); use offset/length` , size: st.size});
+  const fh = await fs.promises.open(abs, 'r');
+  try {
+    const buf = Buffer.alloc(Math.min(length, Math.max(st.size - offset, 0)));
+    const { bytesRead } = await fh.read(buf, 0, buf.length, offset);
+    const slice = buf.subarray(0, bytesRead);
+    audit({ op: 'read', root: root.name, path: rel, bytes: slice.length, offset, ok: true });
+    const meta = { root: root.name, path: rel, size: st.size, offset, bytes: slice.length, truncated: offset + slice.length < st.size };
+    if (isProbablyText(slice)) return send(res, 200, { ...meta, encoding: 'utf8', content: slice.toString('utf8') });
+    return send(res, 200, { ...meta, encoding: 'base64', content: slice.toString('base64') });
+  } finally { await fh.close(); }
 }
 
-function handleSearch(res, root, rel, q) {
+async function handleSearch(res, root, rel, q) {
   if (!q) return send(res, 400, { error: 'missing q' });
   const abs = resolveInRoot(root, rel || '/');
   if (!abs) return send(res, 403, { error: 'path outside authorized root' });
-  const files = [];
-  const st = fs.statSync(abs);
-  if (st.isFile()) files.push(abs); else walk(abs, root.real, 0, files);
+  const deadline = Date.now() + (cfg.searchTimeoutMs || 10000);
   const needle = q.toLowerCase();
   const matches = [];
-  let scanned = 0;
-  for (const f of files) {
-    if (matches.length >= 200) break;
+  let scanned = 0, timedOut = false;
+  const stack = [abs];
+  while (stack.length && matches.length < 200) {
+    if (Date.now() > deadline) { timedOut = true; break; }
+    const cur = stack.pop();
+    let st;
+    try { st = await fs.promises.stat(cur); } catch (_) { continue; }
+    if (st.isDirectory()) {
+      let dirents = [];
+      try { dirents = await fs.promises.readdir(cur, { withFileTypes: true }); } catch (_) {}
+      for (const e of dirents) {
+        if (e.isDirectory() && !SKIP_DIRS.has(e.name)) stack.push(path.join(cur, e.name));
+        else if (e.isFile()) stack.push(path.join(cur, e.name));
+      }
+      continue;
+    }
+    if (!st.isFile() || st.size > MAX_READ) continue;
     let buf;
-    try { if (fs.statSync(f).size > MAX_READ) continue; buf = fs.readFileSync(f); } catch (_) { continue; }
+    try { buf = await fs.promises.readFile(cur); } catch (_) { continue; }
     if (!isProbablyText(buf)) continue;
     scanned++;
+    if (scanned % 50 === 0) await new Promise((r) => setImmediate(r));
     const lines = buf.toString('utf8').split('\n');
     for (let i = 0; i < lines.length && matches.length < 200; i++) {
       if (lines[i].toLowerCase().includes(needle)) {
-        matches.push({ path: path.relative(root.real, f).split(path.sep).join('/'), line: i + 1, text: lines[i].trim().slice(0, 300) });
+        matches.push({ path: path.relative(root.real, cur).split(path.sep).join('/'), line: i + 1, text: lines[i].trim().slice(0, 300) });
       }
     }
   }
   audit({ op: 'search', root: root.name, path: rel || '/', q, matches: matches.length, ok: true });
-  return send(res, 200, { root: root.name, q, scannedFiles: scanned, matches });
+  return send(res, 200, { root: root.name, q, scannedFiles: scanned, matches, timedOut, truncated: matches.length >= 200 || timedOut });
 }
 
 async function handleWrite(req, res) {
@@ -229,9 +273,15 @@ async function handleWrite(req, res) {
   if (buf.length > MAX_WRITE) return send(res, 413, { error: `content larger than maxWriteBytes (${MAX_WRITE})` });
   const abs = resolveInRoot(root, body.path);
   if (!abs) return send(res, 403, { error: 'path outside authorized root' });
-  const tmp = abs + '.junolink-tmp';
-  fs.writeFileSync(tmp, buf);
-  fs.renameSync(tmp, abs);
+  if (body.append === true) {
+    await fs.promises.appendFile(abs, buf);
+    const st2 = await fs.promises.stat(abs);
+    audit({ op: 'write-append', root: root.name, path: body.path, bytes: buf.length, ok: true });
+    return send(res, 200, { ok: true, root: root.name, path: body.path, bytes: buf.length, size: st2.size });
+  }
+  const tmp = abs + '.junolink-tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
+  await fs.promises.writeFile(tmp, buf);
+  await fs.promises.rename(tmp, abs);
   audit({ op: 'write', root: root.name, path: body.path, bytes: buf.length, ok: true });
   return send(res, 200, { ok: true, root: root.name, path: body.path, bytes: buf.length });
 }
@@ -274,8 +324,8 @@ function startJob(root, exe, argv, args) {
   const id = `job-${Date.now().toString(36)}-${++jobSeq}`;
   const job = {
     id, status: 'running', root: root.name, command: exe, args,
-    code: null, stdout: '', stderr: '', error: null,
-    startedAt: Date.now(), finishedAt: null,
+    code: null, stdoutChunks: [], stderrChunks: [], stdoutBytes: 0, stderrBytes: 0, error: null, child: null,
+    startedAt: Date.now(), finishedAt: null, listeners: new Set(),
   };
   JOBS.set(id, job);
   pruneJobs();
@@ -287,12 +337,19 @@ function startJob(root, exe, argv, args) {
     audit({ op: 'exec', root: root.name, command: exe, job: id, ok: false, reason: 'spawn failed' });
     return job;
   }
-  const CAP = 512 * 1024;
+  job.child = child;
+  const CAP = cfg.execOutputCapBytes || 2 * 1024 * 1024;
   const append = (key, chunk) => {
-    if (job[key].length < CAP) job[key] += chunk.toString('utf8').slice(0, CAP - job[key].length);
+    job[key + 'Bytes'] += chunk.length;
+    const kept = job[key + 'Chunks'].reduce((n, b) => n + b.length, 0);
+    if (kept < CAP) job[key + 'Chunks'].push(chunk.subarray(0, CAP - kept));
+    // drop oldest chunks beyond cap so tail stays fresh on long jobs
+    let total = job[key + 'Chunks'].reduce((n, b) => n + b.length, 0);
+    while (total > CAP && job[key + 'Chunks'].length > 1) total -= job[key + 'Chunks'].shift().length;
   };
-  child.stdout.on('data', (c) => append('stdout', c));
-  child.stderr.on('data', (c) => append('stderr', c));
+  const emit = (key, c) => { append(key, c); for (const fn of job.listeners) { try { fn(key, c); } catch (_) {} } };
+  child.stdout.on('data', (c) => emit('stdout', c));
+  child.stderr.on('data', (c) => emit('stderr', c));
   const timer = setTimeout(() => {
     job.error = `timed out after ${EXEC_TIMEOUT_MS}ms`;
     try { child.kill(); } catch (_) {}
@@ -308,20 +365,73 @@ function startJob(root, exe, argv, args) {
       job.status = 'done'; job.code = typeof code === 'number' ? code : 0; job.finishedAt = Date.now();
     }
     audit({ op: 'exec', root: root.name, command: exe, job: id, ok: job.code === 0, code: job.code });
+    for (const fn of job.listeners) { try { fn('end', null); } catch (_) {} }
   });
   return job;
 }
 
+function jobTail(job, key, tailChars) {
+  const text = Buffer.concat(job[key + 'Chunks']).toString('utf8');
+  if (tailChars > 0 && text.length > tailChars) return { text: text.slice(-tailChars), truncated: true };
+  return { text, truncated: job[key + 'Bytes'] > Buffer.byteLength(text) };
+}
 function handleExecStatus(req, res, url) {
   const id = url.searchParams.get('job') || '';
   const job = JOBS.get(id);
   if (!job) return send(res, 404, { error: 'unknown job' });
+  // Default tail keeps poll responses small; tail=0 asks for everything kept.
+  const raw = url.searchParams.get('tail');
+  const tail = raw === null ? 12000 : Math.min(Math.max(parseInt(raw, 10) || 0, 0), 500000);
+  const out = jobTail(job, 'stdout', tail);
+  const err = jobTail(job, 'stderr', tail);
   return send(res, 200, {
     ok: job.status === 'done' ? job.code === 0 : job.status !== 'error',
     jobId: job.id, status: job.status, code: job.code,
-    stdout: job.stdout, stderr: job.stderr, error: job.error,
+    stdout: out.text, stderr: err.text, error: job.error,
+    stdoutBytes: job.stdoutBytes, stderrBytes: job.stderrBytes,
+    stdoutTruncated: out.truncated, stderrTruncated: err.truncated,
     startedAt: job.startedAt, finishedAt: job.finishedAt,
   });
+}
+function handleExecList(req, res) {
+  const jobs = [...JOBS.values()].map((j) => ({
+    jobId: j.id, status: j.status, command: j.command, root: j.root,
+    code: j.code, startedAt: j.startedAt, finishedAt: j.finishedAt,
+    stdoutBytes: j.stdoutBytes, stderrBytes: j.stderrBytes,
+  }));
+  return send(res, 200, { ok: true, jobs });
+}
+async function handleExecCancel(req, res) {
+  let body;
+  try { body = JSON.parse((await readBody(req)).toString('utf8')); }
+  catch (_) { return send(res, 400, { error: 'invalid JSON body' }); }
+  const job = JOBS.get(String(body.job || ''));
+  if (!job) return send(res, 404, { error: 'unknown job' });
+  if (job.status !== 'running') return send(res, 200, { ok: true, jobId: job.id, status: job.status, alreadyFinished: true });
+  job.status = 'cancelled'; job.finishedAt = Date.now();
+  try { if (job.child) job.child.kill(); } catch (_) {}
+  audit({ op: 'exec-cancel', job: job.id, ok: true });
+  return send(res, 200, { ok: true, jobId: job.id, status: job.status });
+}
+
+function handleExecStream(req, res, url) {
+  const id = url.searchParams.get('job') || '';
+  const job = JOBS.get(id);
+  if (!job) return send(res, 404, { error: 'unknown job' });
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+  const write = (event, data) => { if (!res.destroyed && !res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
+  // Replay what is already buffered, then stream live chunks.
+  write('stdout', { text: Buffer.concat(job.stdoutChunks).toString('utf8') });
+  write('stderr', { text: Buffer.concat(job.stderrChunks).toString('utf8') });
+  if (job.status !== 'running') { write('end', { status: job.status, code: job.code }); return res.end(); }
+  const listener = (key, chunk) => {
+    if (key === 'end') { write('end', { status: job.status, code: job.code }); cleanup(); res.end(); }
+    else write(key, { text: chunk.toString('utf8') });
+  };
+  const ping = setInterval(() => write('ping', { t: Date.now() }), 15000);
+  const cleanup = () => { clearInterval(ping); job.listeners.delete(listener); };
+  job.listeners.add(listener);
+  req.on('close', cleanup);
 }
 
 // ---------- server ----------
@@ -329,24 +439,26 @@ async function handler(req, res) {
   res.on('error', () => {});
   try {
     const url = new URL(req.url, 'http://localhost');
-    if (!tokenOk(req)) { audit({ op: 'auth', ok: false, from: req.socket.remoteAddress }); return send(res, 401, { error: 'unauthorized' }); }
+    if (!tokenOk(req)) { METRICS.authFailures++; audit({ op: 'auth', ok: false, from: req.socket.remoteAddress }); return send(res, 401, { error: 'unauthorized' }); }
+    metric(url.pathname);
 
     if (req.method === 'GET' && url.pathname === '/health') {
       return send(res, 200, {
         ok: true, service: 'junolink', version: VERSION,
         roots: [...ROOTS.values()].map((r) => ({ name: r.name, write: r.write })),
-        execEnabled: ALLOW_EXEC,
+        execEnabled: ALLOW_EXEC, uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
+        runningJobs: [...JOBS.values()].filter((j) => j.status === 'running').length,
       });
     }
     if (req.method === 'GET' && url.pathname === '/list') {
       const root = ROOTS.get(url.searchParams.get('root'));
       if (!root) return send(res, 404, { error: 'unknown root' });
-      return handleList(res, root, url.searchParams.get('path') || '/');
+      return handleList(res, root, url.searchParams.get('path') || '/', url);
     }
     if (req.method === 'GET' && url.pathname === '/read') {
       const root = ROOTS.get(url.searchParams.get('root'));
       if (!root) return send(res, 404, { error: 'unknown root' });
-      return handleRead(res, root, url.searchParams.get('path') || '');
+      return handleRead(res, root, url.searchParams.get('path') || '', url);
     }
     if (req.method === 'GET' && url.pathname === '/search') {
       const root = ROOTS.get(url.searchParams.get('root'));
@@ -356,9 +468,18 @@ async function handler(req, res) {
     if (req.method === 'POST' && url.pathname === '/write') return handleWrite(req, res);
     if (req.method === 'POST' && url.pathname === '/exec') return handleExec(req, res);
     if (req.method === 'GET' && url.pathname === '/exec/status') return handleExecStatus(req, res, url);
+    if (req.method === 'GET' && url.pathname === '/exec/list') return handleExecList(req, res);
+    if (req.method === 'GET' && url.pathname === '/exec/stream') return handleExecStream(req, res, url);
+    if (req.method === 'POST' && url.pathname === '/exec/cancel') return handleExecCancel(req, res);
+    if (req.method === 'GET' && url.pathname === '/metrics') {
+      return send(res, 200, { ok: true, version: VERSION, uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
+        ...METRICS, jobs: JOBS.size,
+        runningJobs: [...JOBS.values()].filter((j) => j.status === 'running').length,
+        memoryMB: Math.round(process.memoryUsage().rss / 1048576) });
+    }
     return send(res, 404, { error: 'unknown endpoint' });
   } catch (e) {
-    audit({ op: 'error', message: String(e && e.message).slice(0, 300) });
+    METRICS.errors++; audit({ op: 'error', message: String(e && e.message).slice(0, 300) });
     return send(res, 500, { error: 'internal error' });
   }
 }
@@ -398,7 +519,9 @@ function findTailscaleAddress() {
   const ifaces = os.networkInterfaces();
   for (const list of Object.values(ifaces)) {
     for (const a of list || []) {
-      if (a.family === 'IPv4' && !a.internal) {
+      // Node may report family as 'IPv4' or 4 depending on version.
+      const family = a.family;
+      if ((family === 'IPv4' || family === 4) && !a.internal) {
         const [o1, o2] = a.address.split('.').map(Number);
         if (o1 === 100 && o2 >= 64 && o2 <= 127) return a.address;
       }
@@ -407,20 +530,72 @@ function findTailscaleAddress() {
   return null;
 }
 
-let bind = cfg.bind || 'tailscale';
-if (bind === 'tailscale') {
-  const ts = findTailscaleAddress();
-  if (ts) bind = ts;
-  else {
-    bind = '127.0.0.1';
-    console.error('[junolink] WARNING: no Tailscale address found; binding to 127.0.0.1 only.');
-    console.error('[junolink] Install/start Tailscale, then restart JunoLink so Juno can reach it.');
-  }
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-server.listen(PORT, bind, () => {
-  console.log(`[junolink] v${VERSION} listening on ${scheme}://${bind}:${PORT}`);
-  console.log(`[junolink] roots: ${[...ROOTS.values()].map((r) => `${r.name} -> ${r.real} (${r.write ? 'read/write' : 'read-only'})`).join('; ')}`);
-  console.log(`[junolink] exec: ${ALLOW_EXEC ? 'ENABLED, allowlist: ' + [...EXEC_ALLOWLIST].join(', ') : 'disabled'}`);
-  audit({ op: 'start', bind, port: PORT });
+async function resolveBindAddress() {
+  let bind = cfg.bind || 'tailscale';
+  if (bind !== 'tailscale') return { bind, wantTailscale: false, fallback: false };
+
+  let ts = findTailscaleAddress();
+  if (ts) return { bind: ts, wantTailscale: true, fallback: false };
+
+  const maxWaitMs = Number(cfg.tailscaleWaitMs) > 0 ? Number(cfg.tailscaleWaitMs) : 90000;
+  const intervalMs = 2000;
+  console.error('[junolink] Tailscale address not ready; waiting up to ' + Math.round(maxWaitMs / 1000) + 's...');
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await sleep(intervalMs);
+    ts = findTailscaleAddress();
+    if (ts) {
+      console.error('[junolink] Tailscale address appeared: ' + ts);
+      return { bind: ts, wantTailscale: true, fallback: false };
+    }
+  }
+
+  console.error('[junolink] WARNING: no Tailscale address found; binding to 127.0.0.1 only.');
+  console.error('[junolink] Will keep watching and rebind when Tailscale comes up.');
+  return { bind: '127.0.0.1', wantTailscale: true, fallback: true };
+}
+
+function listenOn(bind, opts) {
+  const isRebind = opts && opts.rebind;
+  server.listen(PORT, bind, () => {
+    console.log('[junolink] v' + VERSION + ' listening on ' + scheme + '://' + bind + ':' + PORT);
+    console.log('[junolink] roots: ' + [...ROOTS.values()].map((r) => r.name + ' -> ' + r.real + ' (' + (r.write ? 'read/write' : 'read-only') + ')').join('; '));
+    console.log('[junolink] exec: ' + (ALLOW_EXEC ? 'ENABLED, allowlist: ' + [...EXEC_ALLOWLIST].join(', ') : 'disabled'));
+    audit({ op: isRebind ? 'rebind' : 'start', bind, port: PORT });
+  });
+}
+
+function watchAndRebindFromLocalhost() {
+  const intervalMs = Number(cfg.tailscaleRetryMs) > 0 ? Number(cfg.tailscaleRetryMs) : 10000;
+  const timer = setInterval(() => {
+    const ts = findTailscaleAddress();
+    if (!ts) return;
+    clearInterval(timer);
+    console.error('[junolink] Tailscale address ' + ts + ' available; rebinding from 127.0.0.1...');
+    server.close((err) => {
+      if (err) {
+        console.error('[junolink] rebind close failed: ' + err.message);
+        return;
+      }
+      listenOn(ts, { rebind: true });
+    });
+  }, intervalMs);
+  if (typeof timer.unref === 'function') timer.unref();
+}
+
+server.headersTimeout = 15000;
+server.requestTimeout = 120000;
+server.keepAliveTimeout = 5000;
+server.maxConnections = cfg.maxConnections || 64;
+server.on('error', (e) => console.error('[junolink] server error:', e.message));
+resolveBindAddress().then(({ bind, wantTailscale, fallback }) => {
+  listenOn(bind, { rebind: false });
+  if (wantTailscale && fallback) watchAndRebindFromLocalhost();
+}).catch((e) => {
+  console.error('[junolink] failed to resolve bind address: ' + (e && e.message ? e.message : e));
+  process.exit(1);
 });
