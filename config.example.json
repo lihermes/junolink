@@ -2,17 +2,36 @@
   "token": "REPLACE-WITH-A-LONG-RANDOM-STRING-AT-LEAST-32-CHARS",
   "port": 7788,
   "bind": "tailscale",
-  "tls": { "cert": "your-machine.your-tailnet.ts.net.crt", "key": "your-machine.your-tailnet.ts.net.key" },
+  "tls": {
+    "cert": "your-machine.your-tailnet.ts.net.crt",
+    "key": "your-machine.your-tailnet.ts.net.key"
+  },
   "roots": [
-    { "name": "project", "path": "D:/path/to/your/project", "write": false }
+    {
+      "name": "project",
+      "path": "D:/path/to/your/project",
+      "write": false
+    }
   ],
   "allowExec": false,
-  "execAllowlist": ["git"],
+  "execAllowlist": [
+    "git"
+  ],
   "execCommands": {
-    "codex": ["node", "C:/Users/YOU/AppData/Roaming/npm/node_modules/@openai/codex/bin/codex.js"]
+    "codex": [
+      "node",
+      "C:/Users/YOU/AppData/Roaming/npm/node_modules/@openai/codex/bin/codex.js"
+    ]
   },
   "execTimeoutMs": 600000,
   "auditLog": "junolink-audit.log",
   "auditMaxBytes": 10485760,
-  "auditKeep": 5
+  "auditKeep": 5,
+  "readonlyToken": "",
+  "allowedSources": [],
+  "maxParallelJobs": 2,
+  "dangerousApproval": true,
+  "verifyCommand": null,
+  "backupKeep": 5,
+  "nodes": []
 }

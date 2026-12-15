@@ -54,6 +54,12 @@ All endpoints require `Authorization: Bearer <token>`. File endpoints take a `ro
 | `POST /write` | Write a file (writable roots only) |
 | `POST /exec` | Start an allowlisted command as an async job → `202 {jobId}` |
 | `GET /exec/status?job=<jobId>` | Poll a job: status, exit code, stdout/stderr |
+| `GET /exec/list` / `GET /exec/stream?job=` / `POST /exec/cancel` | Job list, SSE live output, cancel |
+| `POST /exec/approve` | Approve/reject a job held by the dangerous-command guard |
+| `GET /watch?root=&path=` | SSE file-change events inside a root |
+| `GET /status` / `GET /dashboard` / `GET /metrics` / `GET /quota` | Health, cert days left, queue, per-worker usage |
+| `GET /stat?root=&path=` | File size + sha256 (resumable upload check) |
+| `POST /screenshot` / `POST /notify` | Windows screenshot (base64 PNG) / balloon notification |
 
 ## How it gets used
 
@@ -90,3 +96,14 @@ MIT
 - Audit log rotation: `auditMaxBytes` (default 10 MB) / `auditKeep` (default 5).
 - `junolink-watchdog.js`: health-probe supervisor that restarts the bridge on failure and renews the Tailscale certificate before expiry.
 - Hardened server timeouts and connection limits; stray async faults are logged, never fatal.
+
+
+## v0.5.0
+
+- **Job queue**: same working directory runs serially, different directories in parallel (`maxParallelJobs`, default 2); `POST /exec` accepts `cwd` (relative to root) and optional per-job `verify` command.
+- **Dangerous-command guard**: delete-class patterns (e.g. `git reset --hard`, `rm -rf`) are held as `awaiting-approval` until `POST /exec/approve`.
+- **Readonly token**: optional `readonlyToken` in config — GET-only access. Optional `allowedSources` IP allowlist; source IPs are recorded in metrics/audit.
+- **Resumable writes**: `POST /write` accepts `offset` + per-chunk `sha256`.
+- **Config hot reload**: most settings reload on file change; token/port/tls/roots still need a restart.
+- **Backup rotation**: `junolink.js.bak*` pruned to `backupKeep` (default 5) at startup.
+- Multi-node design notes: see `docs/multi-node.md` (design only).
